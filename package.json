@@ -1,0 +1,20 @@
+{
+  "name": "font-suika-game-v2",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "ひらがなを落として漢字・熟語を作る落ち物物理パズル",
+  "scripts": {
+    "dev": "vite --host",
+    "build": "vite build",
+    "preview": "vite preview --host",
+    "check-dict": "node scripts/check-dict.js"
+  },
+  "dependencies": {
+    "matter-js": "0.20.0"
+  },
+  "devDependencies": {
+    "qrcode": "1.5.4",
+    "vite": "5.4.21"
+  }
+}
