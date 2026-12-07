@@ -51,11 +51,11 @@ html, body {
 .hud-block.next { margin-left: auto; flex-direction: row; align-items: center; gap: 8px; }
 .next-piece {
   width: 40px; height: 40px;
-  border-radius: 50%;
   display: grid; place-items: center;
-  background: #fff3d6;
-  border: 2px solid #d9b77a;
-  font-size: 24px; font-weight: 900;
+  font-size: 32px; font-weight: 900;
+  color: #4a3320;
+  -webkit-text-stroke: 5px #ffe9b8;
+  paint-order: stroke fill;
 }
 .icon-btn {
   width: 36px; height: 36px;
@@ -187,6 +187,7 @@ button.primary, .btns button {
   color: var(--ink);
   cursor: pointer;
 }
+button:disabled { opacity: .5; cursor: wait; }
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 
 .over-title { font-size: 28px; }

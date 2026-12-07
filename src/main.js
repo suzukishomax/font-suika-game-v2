@@ -1,4 +1,4 @@
-import {Game} from './game.js'
+import {Game, STYLES} from './game.js'
 import {store} from './storage.js'
 import {KANJI, WORDS} from './dict.js'
 
@@ -30,12 +30,23 @@ const game = new Game($('#stage'), {
   onGameOver: (result) => setTimeout(() => showGameOver(result), 900),
 })
 
-// フォントを読み込んでから描画計測（字形の中心合わせに使う）
-const allChars = Object.keys(KANJI).join('') + Object.values(KANJI).join('')
+// フォントを読み込んでから文字の物理形状を作る（形状はフォントの字形から生成するため）
+const kanaChars = [...new Set(Object.values(KANJI).join(''))]
+const kanjiChars = Object.keys(KANJI)
+const btnStart = $('#btn-start')
+btnStart.disabled = true
+btnStart.textContent = 'よみこみ中…'
 Promise.all([
-  document.fonts.load('900 30px "Zen Maru Gothic"', allChars),
-  document.fonts.load('800 30px "Shippori Mincho B1"', allChars),
-]).catch(() => {}).finally(() => game.glyphCache.clear())
+  document.fonts.load(STYLES.kana.font, kanaChars.join('')),
+  document.fonts.load(STYLES.kanji.font, kanjiChars.join('')),
+]).catch(() => {}).finally(() => {
+  game.clearShapes()
+  // 全文字の形状を先に作っておく（合体時のカクつき防止。全141文字で 0.1〜0.2 秒程度）
+  for (const c of kanaChars) game.shapeOf('kana', c)
+  for (const c of kanjiChars) game.shapeOf('kanji', c)
+  btnStart.disabled = false
+  btnStart.textContent = 'はじめる'
+})
 
 function startGame() {
   elList.innerHTML = ''
@@ -47,6 +58,13 @@ function startGame() {
 
 $('#btn-start').addEventListener('click', startGame)
 $('#btn-retry').addEventListener('click', startGame)
+
+// 当たり判定の表示切り替え（文字の形がそのまま物理形状になっていることを確認できる）
+const btnHit = $('#btn-hitbox')
+btnHit.addEventListener('click', () => {
+  game.debug = !game.debug
+  btnHit.classList.toggle('off', !game.debug)
+})
 
 const btnSound = $('#btn-sound')
 btnSound.addEventListener('click', () => {

@@ -1,0 +1,29 @@
+<!DOCTYPE html><html><head><meta charset="utf-8">
+<link href="https://fonts.googleapis.com/css2?family=Shippori+Mincho+B1:wght@800&family=Zen+Maru+Gothic:wght@900&display=swap" rel="stylesheet">
+</head><body style="margin:0;background:#fff"><canvas id="c"></canvas>
+<script type="module">
+import {buildGlyphShape, drawSticker} from './src/shape.js'
+import {KANJI} from './src/dict.js'
+const KANA = {font:'900 50px "Zen Maru Gothic"', size:50, dilate:2.5}
+const KJ = {font:'800 66px "Shippori Mincho B1"', size:66, dilate:3}
+const kana = [...new Set(Object.values(KANJI).join(''))]
+const kanji = Object.keys(KANJI)
+const all = kana.map(c=>[c,KANA]).concat(kanji.map(c=>[c,KJ]))
+await document.fonts.load(KANA.font, kana.join('')); await document.fonts.load(KJ.font, kanji.join(''))
+const t0 = performance.now()
+const res = all.map(([c,s]) => [c, s, buildGlyphShape(c, s)])
+const ms = performance.now() - t0
+const cv = document.getElementById('c'), cols = 14, cell = 90
+cv.width = cols*cell; cv.height = Math.ceil(res.length/cols)*cell
+const ctx = cv.getContext('2d')
+res.forEach(([c,s,sh],i) => {
+  const x = (i%cols)*cell+cell/2, y = ((i/cols)|0)*cell+cell/2
+  drawSticker(ctx, c, s, x, y, '#ddd', '#888')
+  for (const p of sh.pieces) { ctx.beginPath(); p.forEach((v,j)=> j?ctx.lineTo(x+v.x,y+v.y):ctx.moveTo(x+v.x,y+v.y)); ctx.closePath(); ctx.strokeStyle='rgba(220,0,0,.8)'; ctx.lineWidth=1; ctx.stroke() }
+  ctx.fillStyle='#00a'; ctx.font='10px sans-serif'; ctx.textAlign='left'; ctx.fillText(sh.pieces.length, x-cell/2+3, y-cell/2+11)
+})
+const counts = res.map(r=>r[2].pieces.length)
+window.__stats = {ms: ms|0, total: res.length, avg: (counts.reduce((a,b)=>a+b)/counts.length).toFixed(1), max: Math.max(...counts),
+  worst: res.sort((a,b)=>b[2].pieces.length-a[2].pieces.length).slice(0,10).map(r=>r[0]+r[2].pieces.length).join(' '),
+  empty: res.filter(r=>!r[2].pieces.length).map(r=>r[0]).join('')}
+</script></body></html>

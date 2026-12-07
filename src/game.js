@@ -1,14 +1,21 @@
 // ─────────────────────────────────────────────
 // 物理演算とゲーム進行（matter-js）
 //
-// ■ 当たり判定
-//   文字ごとに「円」の剛体を使う。描画する円とまったく同じ半径の円で衝突するので、
-//   見た目と当たりがずれない。文字は剛体の回転に合わせて回るので、転がり方も自然。
-//   ひらがな r=23 → 漢字 r=33（ひとまわり大きい）。
+// ■ 当たり判定 ― 文字の形そのもの
+//   shape.js で文字を画素化 → 輪郭抽出 → 凸多角形に分割し、それらを部品(parts)に持つ
+//   1つの複合剛体にする。川 のように離れた画も1つの剛体として一緒に動く。
+//   描画は「縁取り付きの文字」で、当たり判定はその縁取りの外形と一致する。
+//   ひらがな 50px → 漢字 66px（ひとまわり大きい）。
+//
+//   細い画は高速時にすり抜けやすい（matter-js は連続衝突判定なし）ので、
+//   ・1フレームを2回に分けて計算（120Hz）
+//   ・速度の上限を設ける
+//   で対策している。
 //
 // ■ 単語成立の判定
 //   matter-js の collisionStart / collisionActive で「いま接触している2体」を集め、
 //   物理ステップの後でまとめて処理する（ステップ途中で剛体を消すと解決計算が壊れるため）。
+//   接触は部品単位で通知されるので、部品 → 親の剛体に引き直してから判定する。
 //   ・同じ種類（ひらがな同士 / 漢字同士）の接触ペアだけを見る
 //   ・2体の位置関係から読む順を決める：横に並んでいれば左→右、縦なら上→下
 //     （その順で不成立なら逆順も試す）
@@ -18,37 +25,52 @@
 import Matter from 'matter-js'
 import {matchKana, matchWord, WORDS} from './dict.js'
 import {KanaGenerator} from './generator.js'
+import {buildGlyphShape, drawSticker} from './shape.js'
 
-const {Engine, Bodies, Body, Composite, Events} = Matter
+const {Engine, Bodies, Body, Composite, Events, Vertices, Sleeping} = Matter
 
 export const W = 360
 export const H = 600
 const SIDE = 10 // 内壁の太さ（描画上）
 export const LINE_Y = 118 // これより上に溜まるとゲームオーバー
-const DROP_Y = 58
-const R_KANA = 23
-const R_KANJI = 33
-const STEP_MS = 1000 / 60
-const GROW_MS = 220
+const DROP_Y = 60
+const STEP_MS = 1000 / 120 // 物理は 120Hz（1フレーム2回）
+const MAX_SPEED = 13 // px / 16.7ms。細い画のすり抜け防止
+const GROW_MS = 240
 const DANGER_MS = 2600 // 線を越えた状態がこれだけ続くと終了
 const GRACE_MS = 1400 // 落としたばかりの文字は線判定から除外
 const DROP_COOLDOWN = 480
 const COMBO_WINDOW = 1600
-
-const BODY_OPTS = {
-  restitution: 0.12,
-  friction: 0.25,
-  frictionStatic: 0.8,
-  frictionAir: 0.008,
-  density: 0.002,
-  slop: 0.03,
-}
+const NEAR_TOL = 2.5 // この距離(px)以内なら「くっついている」とみなす（縁取り rim の見た目と合わせる）
 
 const FONT_KANA = '"Zen Maru Gothic", "Hiragino Maru Gothic ProN", sans-serif'
 const FONT_KANJI = '"Shippori Mincho B1", "Hiragino Mincho ProN", serif'
 
+// 文字の見た目＝物理形状の設定
+export const STYLES = {
+  kana: {font: `900 50px ${FONT_KANA}`, size: 50, dilate: 2.5},
+  kanji: {font: `800 66px ${FONT_KANJI}`, size: 66, dilate: 3},
+}
+const KANJI_START_SCALE = 0.72 // 合体直後はひらがな程度の大きさから膨らむ
+
+const BODY_OPTS = {
+  restitution: 0.05,
+  friction: 0.45,
+  frictionStatic: 0.9,
+  frictionAir: 0.012,
+  density: 0.002,
+  slop: 0.04,
+  sleepThreshold: 90, // 120Hz で 0.75 秒ほぼ静止したら眠る
+}
+
 const hueOf = (ch) => (ch.codePointAt(0) * 137) % 360
 const easeOutCubic = (t) => 1 - Math.pow(1 - t, 3)
+
+function colorsOf(type, char) {
+  if (type === 'kana') return {edge: '#ffe9b8', rim: '#c99d55', ink: '#4a3320'}
+  const h = hueOf(char)
+  return {edge: `hsl(${h} 70% 84%)`, rim: `hsl(${h} 45% 48%)`, ink: `hsl(${h} 55% 18%)`}
+}
 
 export class Game {
   constructor(canvas, callbacks) {
@@ -57,13 +79,16 @@ export class Game {
     this.cb = callbacks
     this.gen = new KanaGenerator()
     this.sound = new Sound()
-    this.glyphCache = new Map()
+    this.shapes = new Map() // `${type}:${char}` → 形状テンプレート
+    this.sprites = new Map() // `${type}:${char}` → 描画用の画像
+    this.debug = false
 
-    this.engine = Engine.create({positionIterations: 12, velocityIterations: 10})
+    // 静止した文字はスリープさせ、積み上がった山がじわじわ動き続けるのを防ぐ
+    this.engine = Engine.create({positionIterations: 10, velocityIterations: 8, enableSleeping: true})
     this.world = this.engine.world
     this.contacts = []
     const collect = (e) => {
-      for (const p of e.pairs) this.contacts.push([p.bodyA, p.bodyB])
+      for (const p of e.pairs) this.contacts.push([p.bodyA.parent, p.bodyB.parent])
     }
     Events.on(this.engine, 'collisionStart', collect)
     Events.on(this.engine, 'collisionActive', collect)
@@ -80,10 +105,26 @@ export class Game {
     requestAnimationFrame((t) => this.frame(t))
   }
 
+  /** フォント読み込み後に呼ぶ（読み込み前の代替フォントで作った形を捨てる） */
+  clearShapes() {
+    this.shapes.clear()
+    this.sprites.clear()
+  }
+
+  shapeOf(type, char) {
+    const key = `${type}:${char}`
+    let s = this.shapes.get(key)
+    if (!s) {
+      s = buildGlyphShape(char, STYLES[type])
+      this.shapes.set(key, s)
+    }
+    return s
+  }
+
   // ───────── 初期化 ─────────
   reset() {
     Composite.clear(this.world, false)
-    const opt = {isStatic: true, friction: 0.4, restitution: 0.05}
+    const opt = {isStatic: true, friction: 0.5, restitution: 0.05}
     const T = 200
     Composite.add(this.world, [
       Bodies.rectangle(SIDE - T / 2, H / 2 - H, T, H * 4, opt), // 左
@@ -123,16 +164,29 @@ export class Game {
   }
 
   // ───────── 剛体の生成・削除 ─────────
-  spawn(type, char, x, y, {radius, growTo} = {}) {
-    const r = radius ?? (type === 'kana' ? R_KANA : R_KANJI)
-    const body = Bodies.circle(x, y, r, BODY_OPTS)
-    body.ga = {type, char, born: this.time, dead: false}
-    if (growTo && growTo !== r) {
+  /**
+   * 文字の形の複合剛体を作る。(x, y) は文字の描画原点（字面の中心付近）。
+   * 剛体の位置は重心になるので、描画原点との差 offset を覚えておく。
+   */
+  spawn(type, char, x, y, {scale = 1, angle = 0} = {}) {
+    const shape = this.shapeOf(type, char)
+    const parts = shape.pieces.map((piece) => {
+      const verts = Vertices.hull(piece.map((v) => ({x: x + v.x, y: y + v.y})))
+      return Body.create({position: Vertices.centre(verts), vertices: verts, ...BODY_OPTS})
+    })
+    const body = Body.create({parts, ...BODY_OPTS})
+    body.ga = {
+      type, char, born: this.time, dead: false, scale: 1,
+      offset: {x: x - body.position.x, y: y - body.position.y}, // 重心 → 描画原点（回転前・等倍）
+    }
+    if (scale !== 1) {
+      Body.scale(body, scale, scale)
+      body.ga.scale = scale
       body.ga.growing = true
-      body.ga.growFrom = r
-      body.ga.growTo = growTo
+      body.ga.growFrom = scale
       body.ga.growStart = this.time
     }
+    if (angle) Body.setAngle(body, angle)
     Composite.add(this.world, body)
     this.pieces.push(body)
     return body
@@ -142,25 +196,26 @@ export class Game {
     body.ga.dead = true
     Composite.remove(this.world, body)
     this.pieces = this.pieces.filter((b) => b !== body)
+    // 支えが消えるので、眠っている文字を全部起こす（宙に浮いたままにならないように）
+    for (const b of this.pieces) Sleeping.set(b, false)
     this.ghosts.push({
       x: body.position.x, y: body.position.y, angle: body.angle,
-      r: body.circleRadius, type: body.ga.type, char: body.ga.char,
-      t: 0, style: ghostStyle,
+      ga: body.ga, t: 0, style: ghostStyle,
     })
   }
 
   // ───────── 落下操作 ─────────
   clampX(x) {
-    const r = R_KANA
-    return Math.max(SIDE + r + 1, Math.min(W - SIDE - r - 1, x))
+    const s = this.shapeOf('kana', this.current)
+    return Math.max(SIDE - s.minX + 1, Math.min(W - SIDE - s.maxX - 1, x))
   }
 
   drop() {
     if (this.state !== 'playing' || this.time < this.nextDropAt) return
     const x = this.clampX(this.pointerX)
     const b = this.spawn('kana', this.current, x, DROP_Y)
-    // ほんの少しだけ回転を与えて、真上に積み上がり続ける不自然さを避ける
-    Body.setAngularVelocity(b, (Math.random() - 0.5) * 0.02)
+    // ほんの少しだけ回転を与えて、同じ向きで積み上がり続ける不自然さを避ける
+    Body.setAngularVelocity(b, (Math.random() - 0.5) * 0.03)
     this.sound.drop()
     this.nextDropAt = this.time + DROP_COOLDOWN
     this.current = this.gen.take(this.board())
@@ -191,8 +246,20 @@ export class Game {
     this.updateGrowth()
     this.contacts.length = 0
     Engine.update(this.engine, STEP_MS)
+    this.limitSpeed()
+    if ((this.stepCount = (this.stepCount || 0) + 1) % 3 === 0) this.collectNear()
     this.resolveContacts()
     this.checkDanger()
+  }
+
+  limitSpeed() {
+    for (const b of this.pieces) {
+      const v = Body.getVelocity(b)
+      const sp = Math.hypot(v.x, v.y)
+      if (sp > MAX_SPEED) Body.setVelocity(b, {x: (v.x / sp) * MAX_SPEED, y: (v.y / sp) * MAX_SPEED})
+      const av = Body.getAngularVelocity(b)
+      if (Math.abs(av) > 0.25) Body.setAngularVelocity(b, Math.sign(av) * 0.25)
+    }
   }
 
   updateGrowth() {
@@ -200,17 +267,40 @@ export class Game {
       const g = b.ga
       if (!g.growing) continue
       const t = Math.min(1, (this.time - g.growStart) / GROW_MS)
-      const r = g.growFrom + (g.growTo - g.growFrom) * easeOutCubic(t)
-      Body.scale(b, r / b.circleRadius, r / b.circleRadius)
+      const target = g.growFrom + (1 - g.growFrom) * easeOutCubic(t)
+      const k = target / g.scale
+      Sleeping.set(b, false)
+      Body.scale(b, k, k)
+      g.scale = target
       if (t >= 1) g.growing = false
     }
   }
 
   // ───────── 単語成立の判定 ─────────
+  /**
+   * 物理的には数px離れていても、見た目ではくっついて見えるペアを拾う。
+   * 外接矩形で絞り込んでから、部品（凸多角形）同士の最短距離を測る。
+   */
+  collectNear() {
+    const ps = this.pieces
+    for (let i = 0; i < ps.length; i++) {
+      const a = ps[i]
+      if (a.ga.dead || a.ga.growing) continue
+      for (let j = i + 1; j < ps.length; j++) {
+        const b = ps[j]
+        if (b.ga.dead || b.ga.growing || a.ga.type !== b.ga.type) continue
+        if (a.isSleeping && b.isSleeping) continue
+        if (!boundsNear(a.bounds, b.bounds, NEAR_TOL)) continue
+        if (bodyDistance(a, b, NEAR_TOL) <= NEAR_TOL) this.contacts.push([a, b])
+      }
+    }
+  }
+
   resolveContacts() {
     if (!this.contacts.length) return
     const seen = new Set()
     for (const [a, b] of this.contacts) {
+      if (a === b) continue
       const ga = a.ga, gb = b.ga
       if (!ga || !gb || ga.dead || gb.dead) continue // 壁 or 既に消費済み
       if (ga.type !== gb.type || ga.growing || gb.growing) continue
@@ -246,11 +336,16 @@ export class Game {
     const ma = a.mass, mb = b.mass, mt = ma + mb
     const x = (a.position.x * ma + b.position.x * mb) / mt
     const y = (a.position.y * ma + b.position.y * mb) / mt
-    const vx = (a.velocity.x * ma + b.velocity.x * mb) / mt
-    const vy = (a.velocity.y * ma + b.velocity.y * mb) / mt
+    const va = Body.getVelocity(a), vb = Body.getVelocity(b)
+    const vx = (va.x * ma + vb.x * mb) / mt
+    const vy = (va.y * ma + vb.y * mb) / mt
+    // 向きも2体の平均を引き継ぐ（くっついた姿勢から自然に変身）
+    const angle = Math.atan2(Math.sin(a.angle) + Math.sin(b.angle), Math.cos(a.angle) + Math.cos(b.angle))
     this.kill(a, 'merge')
     this.kill(b, 'merge')
-    const k = this.spawn('kanji', kanji, x, y, {radius: R_KANA, growTo: R_KANJI})
+    const k = this.spawn('kanji', kanji, x, y, {scale: KANJI_START_SCALE, angle})
+    // spawn の (x,y) は描画原点なので、重心が合体位置に来るよう補正
+    Body.setPosition(k, {x, y})
     Body.setVelocity(k, {x: vx, y: vy})
     k.ga.born = this.time - GRACE_MS // 合体で生まれた漢字は即座に線判定の対象
 
@@ -261,7 +356,7 @@ export class Game {
     this.cb.onScore?.(this.score)
     this.cb.onKanji?.(kanji, m.reading)
     this.burst(x, y, `hsl(${hueOf(kanji)} 60% 60%)`, 10)
-    this.floaters.push({x, y: y - 30, text: `${m.reading}→${kanji} +${pts}`, t: 0, color: '#2f6f62'})
+    this.floaters.push({x, y: y - 36, text: `${m.reading}→${kanji} +${pts}`, t: 0, color: '#2f6f62'})
     this.sound.merge(combo)
   }
 
@@ -286,7 +381,7 @@ export class Game {
   // ───────── ゲームオーバー判定 ─────────
   checkDanger() {
     const over = this.pieces.some(
-      (b) => !b.ga.dead && this.time - b.ga.born > GRACE_MS && b.position.y - b.circleRadius < LINE_Y,
+      (b) => !b.ga.dead && this.time - b.ga.born > GRACE_MS && b.bounds.min.y < LINE_Y,
     )
     this.danger = over ? this.danger + STEP_MS : Math.max(0, this.danger - STEP_MS * 2)
     if (this.danger >= DANGER_MS) this.gameOver()
@@ -338,58 +433,63 @@ export class Game {
     fit()
   }
 
-  glyph(ch, font, size) {
-    // 字形の実際の上下端から中心を出す（textBaseline:middle だと和文は少しずれる）
-    const key = `${font}|${size}|${ch}`
-    let g = this.glyphCache.get(key)
-    if (!g) {
-      const ctx = this.ctx
-      ctx.font = font
-      const m = ctx.measureText(ch)
-      g = {dx: (m.actualBoundingBoxLeft - m.actualBoundingBoxRight) / 2, dy: (m.actualBoundingBoxAscent - m.actualBoundingBoxDescent) / 2}
-      if (m.actualBoundingBoxAscent > 0) this.glyphCache.set(key, g)
-    }
-    return g
+  /**
+   * 文字の見た目をあらかじめ画像にしておく（毎フレーム縁取り＋影を描くと重いため）。
+   * 縁取り(edge)の外形が当たり判定。外側に細い rim を引いて輪郭をはっきりさせる。
+   */
+  spriteOf(type, char) {
+    const key = `${type}:${char}`
+    let sp = this.sprites.get(key)
+    if (sp) return sp
+    const style = STYLES[type]
+    const c = colorsOf(type, char)
+    const RES = 3 // 1px あたりの解像度（高DPI画面・拡大時もにじまないように）
+    const N = Math.ceil(style.size * 1.8)
+    const cv = document.createElement('canvas')
+    cv.width = cv.height = N * RES
+    const ctx = cv.getContext('2d')
+    ctx.scale(RES, RES)
+    ctx.shadowColor = 'rgba(60,40,20,.22)'
+    ctx.shadowOffsetY = 2
+    ctx.shadowBlur = 3
+    drawSticker(ctx, char, {...style, dilate: style.dilate + 0.9}, N / 2, N / 2, c.rim, c.rim)
+    ctx.shadowColor = 'transparent'
+    drawSticker(ctx, char, style, N / 2, N / 2, c.edge, c.ink)
+    sp = {canvas: cv, N}
+    this.sprites.set(key, sp)
+    return sp
   }
 
-  drawPiece(type, char, x, y, r, angle, alpha = 1, scale = 1) {
+  /** (x, y) は剛体の重心、offset は重心→描画原点（回転前・等倍） */
+  drawGlyph(type, char, x, y, angle, scale, offset, alpha = 1, extraScale = 1) {
     const ctx = this.ctx
+    const sp = this.spriteOf(type, char)
     ctx.save()
     ctx.globalAlpha = alpha
     ctx.translate(x, y)
     ctx.rotate(angle)
-    ctx.scale(scale, scale)
-    let fill, stroke, ink, font, size
-    if (type === 'kana') {
-      fill = '#fff3d6'; stroke = '#d9b77a'; ink = '#4a3320'
-      size = Math.round(r * 1.25)
-      font = `900 ${size}px ${FONT_KANA}`
-    } else {
-      const h = hueOf(char)
-      fill = `hsl(${h} 60% 86%)`; stroke = `hsl(${h} 40% 50%)`; ink = `hsl(${h} 55% 20%)`
-      size = Math.round(r * 1.3)
-      font = `800 ${size}px ${FONT_KANJI}`
+    ctx.scale(scale * extraScale, scale * extraScale)
+    ctx.drawImage(sp.canvas, offset.x - sp.N / 2, offset.y - sp.N / 2, sp.N, sp.N)
+    ctx.restore()
+  }
+
+  drawHitbox(body) {
+    const ctx = this.ctx
+    ctx.save()
+    ctx.lineWidth = 1
+    ctx.strokeStyle = body.ga.type === 'kana' ? 'rgba(230,60,30,.9)' : 'rgba(30,90,230,.9)'
+    ctx.fillStyle = body.ga.type === 'kana' ? 'rgba(230,60,30,.12)' : 'rgba(30,90,230,.12)'
+    for (let i = 1; i < body.parts.length; i++) {
+      const v = body.parts[i].vertices
+      ctx.beginPath()
+      ctx.moveTo(v[0].x, v[0].y)
+      for (let j = 1; j < v.length; j++) ctx.lineTo(v[j].x, v[j].y)
+      ctx.closePath()
+      ctx.fill()
+      ctx.stroke()
     }
-    // 本体（当たり判定の円と同じ半径）
-    ctx.beginPath()
-    ctx.arc(0, 0, r - 1, 0, Math.PI * 2)
-    ctx.fillStyle = fill
-    ctx.fill()
-    ctx.lineWidth = 2
-    ctx.strokeStyle = stroke
-    ctx.stroke()
-    // ハイライト
-    ctx.beginPath()
-    ctx.arc(-r * 0.32, -r * 0.36, r * 0.22, 0, Math.PI * 2)
-    ctx.fillStyle = 'rgba(255,255,255,.55)'
-    ctx.fill()
-    // 文字
-    ctx.font = font
-    ctx.fillStyle = ink
-    ctx.textAlign = 'left'
-    ctx.textBaseline = 'alphabetic'
-    const g = this.glyph(char, font, size)
-    ctx.fillText(char, g.dx, g.dy)
+    ctx.fillStyle = '#000'
+    ctx.beginPath(); ctx.arc(body.position.x, body.position.y, 2, 0, Math.PI * 2); ctx.fill()
     ctx.restore()
   }
 
@@ -428,24 +528,26 @@ export class Game {
     if (this.state === 'playing') {
       const x = this.clampX(this.pointerX)
       const ready = this.time >= this.nextDropAt
+      const sh = this.shapeOf('kana', this.current)
       ctx.save()
       ctx.strokeStyle = 'rgba(74,51,32,.18)'
       ctx.setLineDash([3, 6])
       ctx.lineWidth = 2
-      ctx.beginPath(); ctx.moveTo(x, DROP_Y + R_KANA); ctx.lineTo(x, H - SIDE); ctx.stroke()
+      ctx.beginPath(); ctx.moveTo(x, DROP_Y + sh.maxY); ctx.lineTo(x, H - SIDE); ctx.stroke()
       ctx.restore()
-      this.drawPiece('kana', this.current, x, DROP_Y, R_KANA, 0, ready ? 1 : 0.35)
+      this.drawGlyph('kana', this.current, x, DROP_Y, 0, 1, {x: 0, y: 0}, ready ? 1 : 0.35)
     }
 
     // 文字
     for (const b of this.pieces) {
-      this.drawPiece(b.ga.type, b.ga.char, b.position.x, b.position.y, b.circleRadius, b.angle)
+      this.drawGlyph(b.ga.type, b.ga.char, b.position.x, b.position.y, b.angle, b.ga.scale, b.ga.offset)
     }
+    if (this.debug) for (const b of this.pieces) this.drawHitbox(b)
     // 消えた文字の残像
     for (const g of this.ghosts) {
       const t = g.t / 260
       const sc = g.style === 'pop' ? 1 + t * 0.6 : 1 - t * 0.5
-      this.drawPiece(g.type, g.char, g.x, g.y, g.r, g.angle, 1 - t, sc)
+      this.drawGlyph(g.ga.type, g.ga.char, g.x, g.y, g.angle, g.ga.scale, g.ga.offset, 1 - t, sc)
     }
 
     // 壁
@@ -470,6 +572,7 @@ export class Game {
       ctx.globalAlpha = 1 - t
       ctx.font = `900 ${f.big ? 26 : 15}px ${FONT_KANA}`
       ctx.lineWidth = 4
+      ctx.lineJoin = 'round'
       ctx.strokeStyle = '#fffaf0'
       ctx.strokeText(f.text, f.x, f.y - t * 30)
       ctx.fillStyle = f.color
@@ -487,9 +590,11 @@ export class Game {
       ctx.globalAlpha = t < 0.75 ? 1 : 1 - (t - 0.75) / 0.25
       ctx.translate(W / 2, H * 0.42)
       ctx.scale(sc, sc)
-      ctx.fillStyle = 'rgba(255,250,240,.85)'
+      ctx.fillStyle = 'rgba(255,250,240,.88)'
       roundRect(ctx, -130, -70, 260, 140, 18)
       ctx.fill()
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
       ctx.font = `800 76px ${FONT_KANJI}`
       ctx.fillStyle = '#3b2a1a'
       ctx.fillText(b.word, 0, -10)
@@ -538,6 +643,43 @@ export class Game {
       this.pointerX = this.clampX(this.pointerX)
     })
   }
+}
+
+function boundsNear(p, q, tol) {
+  return p.min.x - tol <= q.max.x && q.min.x - tol <= p.max.x && p.min.y - tol <= q.max.y && q.min.y - tol <= p.max.y
+}
+
+/** 複合剛体どうしの最短距離（tol より遠いことが分かれば打ち切り） */
+function bodyDistance(a, b, tol) {
+  let best = Infinity
+  for (let i = 1; i < a.parts.length; i++) {
+    const pa = a.parts[i]
+    for (let j = 1; j < b.parts.length; j++) {
+      const pb = b.parts[j]
+      if (!boundsNear(pa.bounds, pb.bounds, tol)) continue
+      best = Math.min(best, polyDistance(pa.vertices, pb.vertices))
+      if (best <= tol) return best
+    }
+  }
+  return best
+}
+
+function polyDistance(P, Q) {
+  let d = Infinity
+  for (const v of P) d = Math.min(d, pointSegDist(v, Q))
+  for (const v of Q) d = Math.min(d, pointSegDist(v, P))
+  return d
+}
+
+function pointSegDist(p, poly) {
+  let d = Infinity
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i], b = poly[(i + 1) % poly.length]
+    const dx = b.x - a.x, dy = b.y - a.y
+    const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy || 1)))
+    d = Math.min(d, Math.hypot(p.x - a.x - t * dx, p.y - a.y - t * dy))
+  }
+  return d
 }
 
 /** 2体の位置関係から「読む順」を決める。横並び→左から右、縦並び→上から下 */
