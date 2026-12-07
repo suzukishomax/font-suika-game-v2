@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22%3E%3Ctext y=%22.9em%22 font-size=%2290%22%3E%E5%AD%97%3C/text%3E%3C/svg%3E" />
+  <title>もじおとし ― ひらがな漢字パズル</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Shippori+Mincho+B1:wght@700;800&family=Zen+Maru+Gothic:wght@500;700;900&display=swap" rel="stylesheet" />
+  <script type="module" crossorigin src="/font-suika-game-v2/main/assets/index-D9xPPUPx.js"></script>
+  <link rel="stylesheet" crossorigin href="/font-suika-game-v2/main/assets/index-DGgK1WNX.css">
+</head>
+<body>
+  <div id="app">
+    <header class="hud">
+      <div class="hud-block">
+        <span class="hud-label">とくてん</span>
+        <span id="score" class="hud-value">0</span>
+      </div>
+      <div class="hud-block">
+        <span class="hud-label">さいこう</span>
+        <span id="best" class="hud-value small">0</span>
+      </div>
+      <div class="hud-block next">
+        <span class="hud-label">つぎ</span>
+        <span id="next" class="next-piece"></span>
+      </div>
+      <button id="btn-sound" class="icon-btn" aria-label="音のオンオフ">♪</button>
+    </header>
+
+    <main class="play">
+      <div class="stage-wrap">
+        <canvas id="stage"></canvas>
+      </div>
+      <aside class="side">
+        <h2>完成した熟語</h2>
+        <ul id="word-list"></ul>
+      </aside>
+    </main>
+  </div>
+
+  <!-- タイトル -->
+  <div id="screen-title" class="overlay show">
+    <div class="card">
+      <h1><span class="t-kana">もじ</span><span class="t-kanji">落</span><span class="t-kana">とし</span></h1>
+      <ol class="rules">
+        <li><b>ひらがな</b>を1つずつ落とします</li>
+        <li>ひらがな2つがくっついて言葉になると<br /><b>漢字</b>に変身（ひとまわり大きく）<br /><span class="eg">や＋ま → 山</span></li>
+        <li>漢字2つがくっついて<b>熟語</b>になると消えて得点！<br /><span class="eg">青＋空 → 青空</span></li>
+        <li>線より上にはみ出し続けるとゲームオーバー</li>
+      </ol>
+      <p class="hint">ドラッグ／マウスで位置を決めて、はなすと落ちます<br />（キーボード: ← → で移動、スペースで落とす）</p>
+      <div class="btns">
+        <button id="btn-start" class="primary">はじめる</button>
+        <button class="btn-collection">コレクション</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ゲームオーバー -->
+  <div id="screen-over" class="overlay">
+    <div class="card">
+      <h2 class="over-title">おしまい</h2>
+      <p class="final"><span id="final-score">0</span><small>てん</small></p>
+      <p id="final-rank" class="rank"></p>
+      <h3>この回で完成した熟語</h3>
+      <div id="final-words" class="tile-grid"></div>
+      <h3>この回で生まれた漢字</h3>
+      <div id="final-kanji" class="tile-grid small"></div>
+      <div class="btns">
+        <button id="btn-retry" class="primary">もういちど</button>
+        <button class="btn-collection">コレクション</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- コレクション -->
+  <div id="screen-collection" class="overlay">
+    <div class="card wide">
+      <h2>コレクション</h2>
+      <div class="tabs">
+        <button data-tab="words" class="tab active">熟語 <span id="col-words-count"></span></button>
+        <button data-tab="kanji" class="tab">漢字 <span id="col-kanji-count"></span></button>
+        <button data-tab="scores" class="tab">記録</button>
+      </div>
+      <div id="col-body" class="col-body"></div>
+      <div class="btns">
+        <button id="btn-col-close" class="primary">とじる</button>
+      </div>
+    </div>
+  </div>
+
+</body>
+</html>
